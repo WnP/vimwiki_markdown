@@ -10,6 +10,7 @@ import sys
 
 import markdown
 
+from html.parser import HTMLParser
 from urllib.parse import urlparse
 
 default_template = """<!DOCTYPE html>
@@ -31,7 +32,7 @@ default_template = """<!DOCTYPE html>
     </body>
 </html>
 """
-default_extension = ["fenced_code", "tables", "codehilite", "toc", "smarty"]
+default_extension = ["fenced_code", "tables", "codehilite", "toc"]
 
 vim = shutil.which("vim") and "vim" or (shutil.which("nvim") and "nvim")
 
@@ -74,6 +75,108 @@ def convert_task_lists(html):
     # [ ] followed by optional whitespace
     html = re.sub(r'(<li>)\s*\[ \]\s*', r'\1☐ ', html)
     return html
+
+
+QUOTE_SKIP_TAGS = {"code", "kbd", "pre", "samp", "script", "style"}
+
+
+def _shorten(text, width=80):
+    return re.sub(r"\s+", " ", text).strip()[:width]
+
+
+def _looks_like_quote_pair(text, opening, closing):
+    if closing <= opening + 1:
+        return False
+    if text[opening + 1].isspace() or text[closing - 1].isspace():
+        return False
+    if opening > 0 and text[opening - 1].isdigit():
+        return False
+    if text[closing - 1].isdigit():
+        return False
+    return True
+
+
+def convert_straight_quote_pairs(text):
+    """Convert balanced straight double quotes in a text node."""
+    quote_count = text.count('"')
+    if quote_count == 0:
+        return text, []
+    if quote_count % 2:
+        return text, [
+            'odd number of straight double quotes near "{}"'.format(
+                _shorten(text)
+            )
+        ]
+
+    positions = [i for i, char in enumerate(text) if char == '"']
+    for opening, closing in zip(positions[::2], positions[1::2]):
+        if not _looks_like_quote_pair(text, opening, closing):
+            return text, [
+                'suspicious straight double quotes near "{}"'.format(
+                    _shorten(text)
+                )
+            ]
+
+    chars = list(text)
+    for opening, closing in zip(positions[::2], positions[1::2]):
+        chars[opening] = "“"
+        chars[closing] = "”"
+    return "".join(chars), []
+
+
+class StraightQuoteHTMLParser(HTMLParser):
+    def __init__(self):
+        super().__init__(convert_charrefs=False)
+        self.parts = []
+        self.skip_tags = []
+        self.warnings = []
+
+    def handle_starttag(self, tag, attrs):
+        self.parts.append(self.get_starttag_text())
+        if tag.lower() in QUOTE_SKIP_TAGS:
+            self.skip_tags.append(tag.lower())
+
+    def handle_startendtag(self, tag, attrs):
+        self.parts.append(self.get_starttag_text())
+
+    def handle_endtag(self, tag):
+        self.parts.append("</{}>".format(tag))
+        tag = tag.lower()
+        if tag in QUOTE_SKIP_TAGS:
+            for index in range(len(self.skip_tags) - 1, -1, -1):
+                if self.skip_tags[index] == tag:
+                    del self.skip_tags[index]
+                    break
+
+    def handle_data(self, data):
+        if self.skip_tags:
+            self.parts.append(data)
+            return
+        data, warnings = convert_straight_quote_pairs(data)
+        self.parts.append(data)
+        self.warnings.extend(warnings)
+
+    def handle_entityref(self, name):
+        self.parts.append("&{};".format(name))
+
+    def handle_charref(self, name):
+        self.parts.append("&#{};".format(name))
+
+    def handle_comment(self, data):
+        self.parts.append("<!--{}-->".format(data))
+
+    def handle_decl(self, decl):
+        self.parts.append("<!{}>".format(decl))
+
+    def handle_pi(self, data):
+        self.parts.append("<?{}>".format(data))
+
+
+def convert_straight_quotes_in_html(html):
+    parser = StraightQuoteHTMLParser()
+    parser.feed(html)
+    parser.close()
+    return "".join(parser.parts), parser.warnings
 
 
 def main():
@@ -176,6 +279,11 @@ def main():
 
         # Parse content
         content = md.convert(content)
+        content, quote_warnings = convert_straight_quotes_in_html(content)
+        for warning in quote_warnings:
+            sys.stderr.write(
+                "vimwiki_markdown: smart quote skipped: {}\n".format(warning)
+            )
 
         # Convert task list markers to unicode symbols
         content = convert_task_lists(content)
